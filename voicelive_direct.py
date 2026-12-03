@@ -34,6 +34,9 @@ VOICE_LIVE_ENDPOINT = os.getenv(
 VOICE_LIVE_API_KEY = os.getenv("AZURE_VOICELIVE_API_KEY", "")
 VOICE_LIVE_MODEL = os.getenv("AZURE_VOICELIVE_MODEL", "azure-realtime-mini")
 VOICE_LIVE_DEFAULT_VOICE = os.getenv("AZURE_VOICELIVE_VOICE", "diya")  # "diya" or "ava"
+VOICE_LIVE_TRANSCRIPTION_MODEL = os.getenv(
+    "AZURE_VOICELIVE_TRANSCRIPTION_MODEL", "mai-transcribe-2"
+)
 APP_NAME = "voicelive_adk_app"
 
 SYSTEM_PROMPT = os.getenv(
@@ -135,6 +138,7 @@ class VoiceLiveAdkSession:
             model=VOICE_LIVE_MODEL,
             endpoint=VOICE_LIVE_ENDPOINT,
             voice=self.voice,
+            transcription_model=VOICE_LIVE_TRANSCRIPTION_MODEL,
             greeting_text=GREETING_TEXT,
             api_key=VOICE_LIVE_API_KEY,
             adk_session_id=self.adk_session_id,

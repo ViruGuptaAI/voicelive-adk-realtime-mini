@@ -60,6 +60,7 @@ class AzureVoiceLive(BaseLlm):
     model: str = "azure-realtime-mini"
     endpoint: str
     voice: str = "diya"
+    transcription_model: str = "mai-transcribe-2"
     instructions: str = ""
     greeting_text: str = ""
     api_key: str = ""
@@ -129,7 +130,9 @@ class AzureVoiceLive(BaseLlm):
             input_audio_format=models.InputAudioFormat.PCM16,
             input_audio_sampling_rate=PCM_RATE,
             output_audio_format=models.OutputAudioFormat.PCM16,
-            input_audio_transcription=models.AudioInputTranscriptionOptions(model="azure-speech"),
+            input_audio_transcription=models.AudioInputTranscriptionOptions(
+                model=self.transcription_model
+            ),
             input_audio_noise_reduction=models.AudioNoiseReduction(
                 type="azure_deep_noise_suppression"
             ),

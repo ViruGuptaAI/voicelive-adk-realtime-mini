@@ -32,7 +32,7 @@ Azure Voice Live (South India Foundry Resource)
 - **Real-time voice conversation**:
   - 24 kHz mono PCM16 bidirectional audio (also supports 16 kHz ADK audio via `soxr` resampling).
   - Server VAD (`ServerVad`) with automatic barge-in (`interrupt_response=True`, `auto_truncate=True`) and instant browser playback clearing.
-  - Built-in `azure_deep_noise_suppression`, `server_echo_cancellation`, and `azure-speech` input transcription.
+  - Built-in `azure_deep_noise_suppression`, `server_echo_cancellation`, and `mai-transcribe-2` user input transcription.
 - **Pre-generated opening greeting**: Speaks the configured greeting verbatim as soon as the session is ready, while preserving the full system prompt for all subsequent turns.
 - **Entra ID (keyless) or API key auth**: Uses `DefaultAzureCredential` by default (works with `az login`), with optional `AZURE_VOICELIVE_API_KEY` fallback.
 
