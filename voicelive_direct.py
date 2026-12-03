@@ -1,35 +1,40 @@
+"""Google ADK client -> Azure VoiceLive SDK (South India) -> azure-realtime-mini."""
+
 import asyncio
-import base64
 import json
 import logging
 import os
 import sys
-import time
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from google.adk.agents import Agent, LiveRequestQueue, RunConfig
+from google.adk.agents.run_config import StreamingMode
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from quart import Quart, websocket
+
+from voicelive_adk import AzureVoiceLive, PCM_MIME_24K
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-from azure.identity.aio import DefaultAzureCredential
-from dotenv import load_dotenv
-from quart import Quart, websocket
-from websockets.asyncio.client import connect as ws_connect
-
 load_dotenv()
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Configuration
+# Configuration (South India Foundry resource -> Voice Live -> azure-realtime-mini)
 # ──────────────────────────────────────────────────────────────────────────────
 VOICE_LIVE_ENDPOINT = os.getenv(
-    "AZURE_VOICE_LIVE_ENDPOINT",
-    "wss://foundry-v2-setup.services.ai.azure.com/voice-live/realtime",
+    "AZURE_VOICELIVE_ENDPOINT",
+    "https://foundry-v2-setup.services.ai.azure.com",
 )
-VOICE_LIVE_API_KEY = os.getenv("AZURE_VOICE_LIVE_API_KEY", "")
-VOICE_LIVE_API_VERSION = os.getenv("VOICE_LIVE_API_VERSION", "v1")
-VOICE_LIVE_MODEL = os.getenv("VOICE_LIVE_MODEL", "azure-realtime-mini")
-VOICE_LIVE_DEFAULT_VOICE = os.getenv("VOICE_LIVE_VOICE", "diya")  # "diya" or "ava"
-SCOPE = "https://cognitiveservices.azure.com/.default"
+VOICE_LIVE_API_KEY = os.getenv("AZURE_VOICELIVE_API_KEY", "")
+VOICE_LIVE_MODEL = os.getenv("AZURE_VOICELIVE_MODEL", "azure-realtime-mini")
+VOICE_LIVE_DEFAULT_VOICE = os.getenv("AZURE_VOICELIVE_VOICE", "diya")  # "diya" or "ava"
+APP_NAME = "voicelive_adk_app"
 
 SYSTEM_PROMPT = os.getenv(
     "VOICE_LIVE_INSTRUCTIONS",
@@ -102,116 +107,73 @@ logger = logging.getLogger("voicelive_direct")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Auth & URL helpers
+# Google ADK Live Session Bridge
 # ──────────────────────────────────────────────────────────────────────────────
-def build_ws_url() -> str:
-    endpoint = VOICE_LIVE_ENDPOINT.rstrip("/")
-    if endpoint.startswith("https://"):
-        endpoint = "wss://" + endpoint[len("https://"):]
-    elif endpoint.startswith("http://"):
-        endpoint = "ws://" + endpoint[len("http://"):]
-    if "/voice-live/realtime" not in endpoint:
-        endpoint = f"{endpoint}/voice-live/realtime"
-    return f"{endpoint}?api-version={VOICE_LIVE_API_VERSION}&model={VOICE_LIVE_MODEL}"
+class VoiceLiveAdkSession:
+    """Bridges browser PCM16 WebSocket <-> Google ADK Runner.run_live() <-> Azure VoiceLive SDK."""
 
-
-async def get_auth_headers() -> dict[str, str]:
-    if VOICE_LIVE_API_KEY:
-        return {"api-key": VOICE_LIVE_API_KEY}
-    async with DefaultAzureCredential() as credential:
-        token = (await credential.get_token(SCOPE)).token
-    return {"Authorization": f"Bearer {token}"}
-
-
-def build_session_config(voice: str = VOICE_LIVE_DEFAULT_VOICE) -> dict:
-    selected_voice = voice if voice in {"diya", "ava"} else VOICE_LIVE_DEFAULT_VOICE
-    return {
-        "type": "session.update",
-        "session": {
-            "type": "realtime",
-            "instructions": SYSTEM_PROMPT,
-            "output_modalities": ["audio"],
-            "greeting": {
-                "type": "template",
-                "text": GREETING_TEXT,
-            },
-            "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                    "noise_reduction": {"type": "azure_deep_noise_suppression"},
-                    "echo_cancellation": {"type": "server_echo_cancellation"},
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "threshold": 0.5,
-                        "prefix_padding_ms": 300,
-                        "silence_duration_ms": 500,
-                        "create_response": True,
-                        "interrupt_response": True,
-                        "auto_truncate": True,
-                        "appended_text_after_truncation": " [The user interrupted me.]",
-                    },
-                },
-                "output": {
-                    "voice": selected_voice,
-                    "voice_type": "azure-realtime-native",
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                },
-            },
-        },
-    }
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Voice Live Session Bridge
-# ──────────────────────────────────────────────────────────────────────────────
-class VoiceLiveSession:
     def __init__(self, browser_ws, voice: str = VOICE_LIVE_DEFAULT_VOICE):
         self.browser_ws = browser_ws
-        self.voice = voice
-        self.vl_ws = None
-        self.session_id = ""
-        self._receive_task: asyncio.Task | None = None
+        self.voice = voice if voice in {"diya", "ava"} else VOICE_LIVE_DEFAULT_VOICE
+        self.user_id = f"user_{uuid4().hex[:8]}"
+        self.adk_session_id = f"adk_{uuid4().hex[:8]}"
+        self.azure_session_id = ""
+        self.live_queue = LiveRequestQueue()
+        self._event_task: asyncio.Task | None = None
         self._closed = False
-        self._turn_count = 0
-        self._speech_end_ts: float | None = None
-        self._first_audio_logged = False
-        self._transcript_buf: list[str] = []
+        self._session_announced = False
 
     async def start(self) -> None:
-        url = build_ws_url()
-        headers = await get_auth_headers()
-        logger.info("Connecting to Voice Live: %s (voice=%s)", url, self.voice)
-
-        self.vl_ws = await ws_connect(
-            url,
-            additional_headers=headers,
-            max_size=None,
-            ping_interval=20,
-            ping_timeout=20,
+        session_service = InMemorySessionService()
+        await session_service.create_session(
+            app_name=APP_NAME,
+            user_id=self.user_id,
+            session_id=self.adk_session_id,
         )
 
-        # Wait for session.created
-        created = json.loads(await self.vl_ws.recv())
-        self.session_id = created.get("session", {}).get("id", "")
-        logger.info("Session created (id=%s)", self.session_id)
-        await self._send_to_browser(
-            json.dumps({"Kind": "Session", "SessionId": self.session_id})
+        llm = AzureVoiceLive(
+            model=VOICE_LIVE_MODEL,
+            endpoint=VOICE_LIVE_ENDPOINT,
+            voice=self.voice,
+            greeting_text=GREETING_TEXT,
+            api_key=VOICE_LIVE_API_KEY,
+            adk_session_id=self.adk_session_id,
+            adk_user_id=self.user_id,
+        )
+        agent = Agent(
+            name="priya_jio_voice_agent",
+            model=llm,
+            instruction=SYSTEM_PROMPT,
+        )
+        runner = Runner(
+            app_name=APP_NAME,
+            agent=agent,
+            session_service=session_service,
+        )
+        run_config = RunConfig(
+            streaming_mode=StreamingMode.BIDI,
+            response_modalities=["AUDIO"],
         )
 
-        # Start receiving before/as session.update triggers the native template greeting
-        self._receive_task = asyncio.create_task(self._receive_loop())
-        await self.vl_ws.send(json.dumps(build_session_config(self.voice)))
+        logger.info(
+            "Starting Google ADK live session (adk_session=%s, model=%s, voice=%s, endpoint=%s)",
+            self.adk_session_id,
+            VOICE_LIVE_MODEL,
+            self.voice,
+            VOICE_LIVE_ENDPOINT,
+        )
+        self._event_task = asyncio.create_task(self._consume_adk_events(runner, run_config))
 
-    async def handle_browser_audio(self, data: bytes | str) -> None:
-        if self._closed or self.vl_ws is None:
+    async def handle_browser_message(self, data: bytes | str) -> None:
+        if self._closed:
             return
         if isinstance(data, bytes):
-            audio_b64 = base64.b64encode(data).decode("ascii")
-            await self.vl_ws.send(
-                json.dumps({
-                    "type": "input_audio_buffer.append",
-                    "audio": audio_b64,
-                })
+            self.live_queue.send_realtime(
+                types.Blob(data=data, mime_type=PCM_MIME_24K)
+            )
+        elif isinstance(data, str) and data.strip():
+            self.live_queue.send_content(
+                types.Content(role="user", parts=[types.Part(text=data.strip())])
             )
 
     async def _send_to_browser(self, payload: bytes | str) -> None:
@@ -222,89 +184,84 @@ class VoiceLiveSession:
         except Exception:
             self._closed = True
 
-    async def _receive_loop(self) -> None:
-        assert self.vl_ws is not None
+    async def _consume_adk_events(self, runner: Runner, run_config: RunConfig) -> None:
         try:
-            async for raw in self.vl_ws:
-                event = json.loads(raw)
-                etype = event.get("type", "")
+            async for event in runner.run_live(
+                user_id=self.user_id,
+                session_id=self.adk_session_id,
+                live_request_queue=self.live_queue,
+                run_config=run_config,
+            ):
+                if self._closed:
+                    break
 
-                if etype == "session.updated":
-                    session_cfg = event.get("session", {})
-                    out_cfg = session_cfg.get("audio", {}).get("output", {})
+                meta = event.custom_metadata or {}
+                azure_sid = meta.get("azure_session_id", "")
+                if azure_sid and not self._session_announced:
+                    self.azure_session_id = azure_sid
+                    self._session_announced = True
                     logger.info(
-                        "Session updated (id=%s, voice=%s, type=%s)",
-                        session_cfg.get("id", self.session_id),
-                        out_cfg.get("voice"),
-                        out_cfg.get("voice_type"),
+                        "Voice Live ready via ADK (azure_session=%s, adk_session=%s)",
+                        azure_sid,
+                        self.adk_session_id,
+                    )
+                    await self._send_to_browser(
+                        json.dumps({
+                            "Kind": "Session",
+                            "SessionId": f"{azure_sid} (ADK: {self.adk_session_id})",
+                        })
                     )
 
-                elif etype == "input_audio_buffer.speech_started":
-                    self._turn_count += 1
-                    logger.info("[Turn %d] User started speaking (barge-in)", self._turn_count)
+                if event.interrupted:
+                    logger.info("Barge-in detected — clearing browser playback")
                     await self._send_to_browser(json.dumps({"Kind": "StopAudio"}))
 
-                elif etype == "input_audio_buffer.speech_stopped":
-                    self._speech_end_ts = time.monotonic()
-                    self._first_audio_logged = False
-                    logger.info("[Turn %d] User stopped speaking", self._turn_count)
-
-                elif etype == "conversation.item.input_audio_transcription.completed":
-                    text = (event.get("transcript") or "").strip()
-                    if text:
-                        logger.info("[Turn %d] User: %s", self._turn_count, text)
+                if event.input_transcription and event.input_transcription.text:
+                    user_text = event.input_transcription.text.strip()
+                    if user_text:
+                        logger.info("User: %s", user_text)
                         await self._send_to_browser(
-                            json.dumps({"Kind": "UserTranscription", "Text": text})
+                            json.dumps({"Kind": "UserTranscription", "Text": user_text})
                         )
 
-                elif etype in ("response.output_audio.delta", "response.audio.delta"):
-                    if not self._first_audio_logged and self._speech_end_ts is not None:
-                        latency_ms = int((time.monotonic() - self._speech_end_ts) * 1000)
-                        logger.info("[Turn %d] First audio latency: %dms", self._turn_count, latency_ms)
-                        self._first_audio_logged = True
-                    delta = event.get("delta", "")
-                    if delta:
-                        await self._send_to_browser(base64.b64decode(delta))
-
-                elif etype in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
-                    self._transcript_buf.append(event.get("delta", ""))
-
-                elif etype in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
-                    transcript = event.get("transcript") or "".join(self._transcript_buf)
-                    self._transcript_buf.clear()
-                    if transcript:
-                        logger.info("Agent: %s", transcript)
+                if event.output_transcription and event.output_transcription.text:
+                    agent_text = event.output_transcription.text.strip()
+                    if agent_text:
+                        logger.info("Agent: %s", agent_text)
                         await self._send_to_browser(
-                            json.dumps({"Kind": "Transcription", "Text": transcript})
+                            json.dumps({"Kind": "Transcription", "Text": agent_text})
                         )
 
-                elif etype == "error":
-                    logger.error("Voice Live error: %s", json.dumps(event))
-                    err_msg = event.get("error", {}).get("message", str(event))
-                    await self._send_to_browser(
-                        json.dumps({"Kind": "Error", "Text": err_msg})
-                    )
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.inline_data and part.inline_data.data:
+                            await self._send_to_browser(part.inline_data.data)
 
         except asyncio.CancelledError:
             pass
-        except Exception:
+        except Exception as err:
             if not self._closed:
-                logger.exception("Voice Live receive loop error")
+                logger.exception("ADK Voice Live session error")
+                await self._send_to_browser(
+                    json.dumps({"Kind": "Error", "Text": str(err)})
+                )
 
     async def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
-        if self._receive_task and not self._receive_task.done():
-            self._receive_task.cancel()
+        self.live_queue.close()
+        if self._event_task and not self._event_task.done():
+            self._event_task.cancel()
             try:
-                await self._receive_task
+                await self._event_task
             except asyncio.CancelledError:
                 pass
-        if self.vl_ws is not None:
-            try:
-                await self.vl_ws.close()
-            except Exception:
-                pass
-        logger.info("Session closed (id=%s)", self.session_id)
+        logger.info(
+            "ADK session closed (adk_session=%s, azure_session=%s)",
+            self.adk_session_id,
+            self.azure_session_id,
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -323,12 +280,12 @@ async def web_ws():
     voice = websocket.args.get("voice", VOICE_LIVE_DEFAULT_VOICE)
     logger.info("Browser connected (voice=%s)", voice)
 
-    session = VoiceLiveSession(websocket, voice=voice)
+    session = VoiceLiveAdkSession(websocket, voice=voice)
     try:
         await session.start()
         while True:
             msg = await websocket.receive()
-            await session.handle_browser_audio(msg)
+            await session.handle_browser_message(msg)
     except asyncio.CancelledError:
         pass
     except Exception:
