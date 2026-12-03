@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Live Direct — Conversational Demo</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 1.5rem;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      background: #f0f4f8;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      box-sizing: border-box;
+      color: #222;
+    }
+
+    h1 {
+      font-size: 1.9rem;
+      margin: 0.5rem 0 0.4rem;
+    }
+
+    .subtitle {
+      font-size: 0.98rem;
+      color: #555;
+      margin-bottom: 1.25rem;
+      text-align: center;
+    }
+
+    .bar {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      margin-bottom: 1rem;
+    }
+
+    select {
+      padding: 0.65rem 0.9rem;
+      font-size: 0.98rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 0.5rem;
+      background: #fff;
+    }
+
+    button {
+      padding: 0.75rem 1.5rem;
+      font-size: 1rem;
+      border: none;
+      border-radius: 0.5rem;
+      cursor: pointer;
+      transition: background 0.2s ease;
+    }
+
+    #startBtn {
+      background-color: #0078d4;
+      color: #fff;
+    }
+
+    #startBtn:hover:not(:disabled) {
+      background-color: #005ea0;
+    }
+
+    #startBtn:disabled {
+      background-color: #93c5fd;
+      cursor: not-allowed;
+    }
+
+    #stopBtn {
+      background-color: #e81123;
+      color: #fff;
+    }
+
+    #stopBtn:disabled {
+      background-color: #f3b2b2;
+      cursor: not-allowed;
+    }
+
+    .status {
+      font-size: 0.9rem;
+      color: #475569;
+      margin-bottom: 1rem;
+    }
+
+    .status code {
+      background: #e2e8f0;
+      padding: 0.15rem 0.45rem;
+      border-radius: 0.3rem;
+    }
+
+    #transcript {
+      width: 100%;
+      max-width: 680px;
+      height: 360px;
+      overflow-y: auto;
+      background: #fff;
+      border: 1px solid #dbe4ee;
+      border-radius: 0.75rem;
+      padding: 1rem;
+      box-sizing: border-box;
+      text-align: left;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    }
+
+    .msg {
+      margin-bottom: 0.75rem;
+      line-height: 1.45;
+    }
+
+    .msg.agent strong {
+      color: #0078d4;
+    }
+
+    .msg.user strong {
+      color: #0f766e;
+    }
+
+    .msg.system {
+      color: #64748b;
+      font-size: 0.88rem;
+      font-style: italic;
+    }
+
+    footer {
+      margin-top: auto;
+      padding-top: 1.25rem;
+      font-size: 0.85rem;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <h1>Voice Live Direct</h1>
+  <div class="subtitle">Real-time conversational voice with <strong>azure-realtime-mini</strong> (native voices)</div>
+
+  <div class="bar">
+    <label for="voiceSelect">Voice:</label>
+    <select id="voiceSelect">
+      <option value="diya" selected>Diya (azure-realtime-native)</option>
+      <option value="ava">Ava (azure-realtime-native)</option>
+    </select>
+    <button id="startBtn" onclick="startStreaming()">Start Talking</button>
+    <button id="stopBtn" onclick="stopStreaming()" disabled>Stop</button>
+  </div>
+
+  <div class="status" id="statusBar">Status: <code>Disconnected</code></div>
+
+  <div id="transcript">
+    <div class="msg system">Click "Start Talking" and allow microphone access to begin a live voice session.</div>
+  </div>
+
+  <footer>Powered by Azure Voice Live • Direct WebSocket</footer>
+
+  <script>
+    let mediaStream, source, processor, socket;
+    let audioContext = new AudioContext({ sampleRate: 24000 });
+    let workletNode;
+    let workletLoaded = false;
+
+    const statusBar = document.getElementById('statusBar');
+    const transcriptEl = document.getElementById('transcript');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const voiceSelect = document.getElementById('voiceSelect');
+
+    function setStatus(text, sessionId = '') {
+      statusBar.innerHTML = sessionId
+        ? `Status: <code>${text}</code> • Session: <code>${sessionId}</code>`
+        : `Status: <code>${text}</code>`;
+    }
+
+    function addLine(role, text) {
+      const div = document.createElement('div');
+      div.className = `msg ${role}`;
+      if (role === 'system') {
+        div.textContent = text;
+      } else {
+        const label = role === 'agent' ? 'Agent' : 'You';
+        div.innerHTML = `<strong>${label}:</strong> `;
+        div.appendChild(document.createTextNode(text));
+      }
+      transcriptEl.appendChild(div);
+      transcriptEl.scrollTop = transcriptEl.scrollHeight;
+    }
+
+    async function ensureAudioProcessor() {
+      if (workletLoaded) return;
+      await audioContext.audioWorklet.addModule('/static/audio-processor.js');
+      workletNode = new AudioWorkletNode(audioContext, 'audio-processor');
+      workletNode.connect(audioContext.destination);
+      workletLoaded = true;
+    }
+
+    async function playAudio(arrayBuffer) {
+      if (audioContext.state === 'suspended') await audioContext.resume();
+      const int16 = new Int16Array(arrayBuffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / (int16[i] < 0 ? 0x8000 : 0x7FFF);
+      }
+      workletNode.port.postMessage({ pcm: float32 });
+    }
+
+    function stopPlayback() {
+      if (workletNode) workletNode.port.postMessage({ clear: true });
+    }
+
+    function float32ToInt16(float32Array) {
+      const int16 = new Int16Array(float32Array.length);
+      for (let i = 0; i < float32Array.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32Array[i]));
+        int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return int16;
+    }
+
+    async function startMicrophone() {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      source = audioContext.createMediaStreamSource(mediaStream);
+      processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+      processor.onaudioprocess = (event) => {
+        const input = event.inputBuffer.getChannelData(0);
+        const pcm = float32ToInt16(input);
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(pcm.buffer);
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(audioContext.destination);
+    }
+
+    function stopMicrophone() {
+      if (processor && typeof processor.disconnect === 'function') {
+        processor.disconnect();
+        processor = null;
+      }
+      if (source && typeof source.disconnect === 'function') {
+        source.disconnect();
+        source = null;
+      }
+      if (mediaStream && mediaStream.getTracks) {
+        mediaStream.getTracks().forEach(t => t.stop());
+        mediaStream = null;
+      }
+    }
+
+    function stopStreaming() {
+      stopPlayback();
+      if (socket) socket.close();
+    }
+
+    async function startStreaming() {
+      startBtn.disabled = true;
+      voiceSelect.disabled = true;
+      setStatus('Connecting...');
+
+      try {
+        await ensureAudioProcessor();
+        await audioContext.resume();
+      } catch (err) {
+        console.error('Audio setup failed:', err);
+        addLine('system', `Audio error: ${err.message}`);
+        startBtn.disabled = false;
+        voiceSelect.disabled = false;
+        setStatus('Disconnected');
+        return;
+      }
+
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const voice = voiceSelect.value;
+      const wsUrl = `${wsProtocol}://${window.location.host}/web/ws?voice=${encodeURIComponent(voice)}`;
+
+      socket = new WebSocket(wsUrl);
+      socket.binaryType = 'arraybuffer';
+
+      socket.onopen = async () => {
+        try {
+          await startMicrophone();
+          stopBtn.disabled = false;
+          setStatus('Connected');
+          addLine('system', `Connected (voice: ${voice}). Start speaking!`);
+        } catch (err) {
+          console.error('Microphone error:', err);
+          addLine('system', `Microphone error: ${err.message}`);
+          socket.close();
+        }
+      };
+
+      socket.onmessage = async (event) => {
+        if (typeof event.data === 'string') {
+          const msg = JSON.parse(event.data);
+          if (msg.Kind === 'Session') {
+            setStatus('Live', msg.SessionId);
+          } else if (msg.Kind === 'StopAudio') {
+            stopPlayback();
+          } else if (msg.Kind === 'Transcription') {
+            addLine('agent', msg.Text);
+          } else if (msg.Kind === 'UserTranscription') {
+            addLine('user', msg.Text);
+          } else if (msg.Kind === 'Error') {
+            addLine('system', `Error: ${msg.Text}`);
+          }
+        } else if (event.data instanceof ArrayBuffer) {
+          playAudio(event.data);
+        }
+      };
+
+      socket.onclose = () => {
+        stopMicrophone();
+        stopPlayback();
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        voiceSelect.disabled = false;
+        setStatus('Disconnected');
+        addLine('system', 'Session closed.');
+      };
+
+      socket.onerror = (err) => {
+        console.error('WebSocket error:', err);
+      };
+    }
+  </script>
+</body>
+</html>
